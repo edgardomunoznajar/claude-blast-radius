@@ -1,0 +1,4 @@
+test-home/
+.claude/blast-radius-logs/
+*.swp
+.DS_Store

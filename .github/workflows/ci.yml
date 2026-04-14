@@ -1,0 +1,102 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint:
+    name: shellcheck + bash syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck jq
+
+      - name: shellcheck
+        run: |
+          shellcheck hooks/blast-radius-check.sh install.sh uninstall.sh
+
+      - name: bash syntax check
+        run: |
+          bash -n hooks/blast-radius-check.sh
+          bash -n install.sh
+          bash -n uninstall.sh
+
+      - name: settings-snippet.json is valid JSON
+        run: jq empty settings-snippet.json
+
+  install-test:
+    name: install.sh idempotency + shape
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: install deps
+        run: sudo apt-get update && sudo apt-get install -y jq
+
+      - name: first install into throwaway CLAUDE_HOME
+        run: |
+          export CLAUDE_HOME="$PWD/test-home"
+          rm -rf "$CLAUDE_HOME"
+          ./install.sh
+          test -L "$CLAUDE_HOME/hooks/blast-radius-check.sh"
+          test -L "$CLAUDE_HOME/skills/check-blast-radius"
+          jq -e '.hooks.PostToolUse | length >= 1' "$CLAUDE_HOME/settings.json"
+          jq -e '.hooks.Stop | length >= 1' "$CLAUDE_HOME/settings.json"
+
+      - name: second install is idempotent (no duplication)
+        run: |
+          export CLAUDE_HOME="$PWD/test-home"
+          ./install.sh
+          COUNT=$(jq '[.hooks.PostToolUse[].hooks[].command | select(contains("blast-radius-check.sh"))] | length' "$CLAUDE_HOME/settings.json")
+          test "$COUNT" = "1" || { echo "expected 1 postedit entry, got $COUNT"; exit 1; }
+          COUNT=$(jq '[.hooks.Stop[].hooks[].command | select(contains("blast-radius-check.sh"))] | length' "$CLAUDE_HOME/settings.json")
+          test "$COUNT" = "1" || { echo "expected 1 stop entry, got $COUNT"; exit 1; }
+
+      - name: existing unrelated hooks are preserved
+        run: |
+          export CLAUDE_HOME="$PWD/test-home"
+          rm -rf "$CLAUDE_HOME"
+          mkdir -p "$CLAUDE_HOME"
+          cat > "$CLAUDE_HOME/settings.json" <<'JSON'
+          {
+            "env": {"FOO": "bar"},
+            "hooks": {
+              "PreToolUse": [
+                {"matcher": "Bash", "hooks": [{"type": "command", "command": "/tmp/other.sh"}]}
+              ]
+            }
+          }
+          JSON
+          ./install.sh
+          jq -e '.env.FOO == "bar"' "$CLAUDE_HOME/settings.json"
+          jq -e '.hooks.PreToolUse[0].hooks[0].command == "/tmp/other.sh"' "$CLAUDE_HOME/settings.json"
+
+      - name: uninstall strips entries and preserves everything else
+        run: |
+          export CLAUDE_HOME="$PWD/test-home"
+          ./uninstall.sh
+          jq -e '.env.FOO == "bar"' "$CLAUDE_HOME/settings.json"
+          jq -e '.hooks.PreToolUse[0].hooks[0].command == "/tmp/other.sh"' "$CLAUDE_HOME/settings.json"
+          COUNT=$(jq '[.hooks.PostToolUse // [] | .[].hooks[]?.command // "" | select(contains("blast-radius-check.sh"))] | length' "$CLAUDE_HOME/settings.json")
+          test "$COUNT" = "0" || { echo "expected 0 postedit entries after uninstall, got $COUNT"; exit 1; }
+
+  dogfood:
+    name: hook manual mode against self
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: install deps
+        run: sudo apt-get update && sudo apt-get install -y jq
+
+      - name: run the hook in manual mode
+        run: |
+          chmod +x hooks/blast-radius-check.sh
+          CLAUDE_PROJECT_DIR="$PWD" CLAUDE_SESSION_ID=ci-dogfood hooks/blast-radius-check.sh manual || true
