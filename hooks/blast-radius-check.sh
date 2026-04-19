@@ -146,8 +146,17 @@ CHANGED="$(
     } | sort -u
 )"
 
-# Filter to source files we know how to parse.
-SRC="$(echo "$CHANGED" | grep -E '\.(java|kt|py|ts|tsx|js|jsx)$' || true)"
+# Filter to source files we know how to parse. Symbols defined inside
+# test files (Test*, *_test, conftest, fixtures, pytest helpers) are
+# themselves test-only by construction — flagging "uncovered" on a test
+# fixture generated ~45% false positives in real-world use. Drop test-
+# defined files at the source step; their callers are still searchable
+# via the regular grep.
+SRC="$(echo "$CHANGED" | grep -E '\.(java|kt|py|ts|tsx|js|jsx)$' \
+    | grep -vE '/(test|tests|spec|specs|__tests__)/' \
+    | grep -vE '(^|/)(test_|conftest|spec_)[^/]*\.(py|ts|tsx|js|jsx)$' \
+    | grep -vE '(Test|Spec|IT)\.(java|kt)$' \
+    || true)"
 
 if [ -z "$SRC" ]; then
     exit 0
