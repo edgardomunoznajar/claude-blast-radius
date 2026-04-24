@@ -370,6 +370,71 @@ run_compile() {
 }
 
 # ---------------------------------------------------------------------------
+# BLAST-4: format/lint check. Runs the same tools CI runs so we catch ruff
+# / spotless drift before a push triggers a CI rebuild cycle. Same gate
+# semantics as run_compile (Stop mode or [blast-compile] marker).
+# ---------------------------------------------------------------------------
+FORMAT_STATUS="SKIPPED"
+FORMAT_TAIL=""
+run_format_check() {
+    local has_java=0 has_py=0 has_ts=0
+    while IFS= read -r f; do
+        [ -z "$f" ] && continue
+        case "$f" in
+            *.java|*.kt) has_java=1 ;;
+        esac
+        case "$f" in
+            data-service/*) [[ "$f" == *.py ]] && has_py=1 ;;
+        esac
+        case "$f" in
+            frontend-us/*) [[ "$f" == *.ts || "$f" == *.tsx ]] && has_ts=1 ;;
+        esac
+    done <<< "$SRC"
+
+    local tmp rc combined_status
+    tmp="$(mktemp)"
+    combined_status="OK"
+
+    # Python: ruff format --check + ruff check (mirrors data-service CI lane)
+    if [ "$has_py" = "1" ] && [ -f "data-service/pyproject.toml" ]; then
+        ( cd data-service && timeout 30 uv run ruff format --check src/ tests/ ) >"$tmp" 2>&1
+        rc=$?
+        if [ $rc -ne 0 ]; then
+            combined_status="FAILED"
+            FORMAT_TAIL="$(printf "ruff format --check (data-service):\n%s\n" "$(tail -n 20 "$tmp")")"
+        fi
+        if [ "$combined_status" = "OK" ]; then
+            ( cd data-service && timeout 30 uv run ruff check src/ tests/ ) >"$tmp" 2>&1
+            rc=$?
+            if [ $rc -ne 0 ]; then
+                combined_status="FAILED"
+                FORMAT_TAIL="$(printf "ruff check (data-service):\n%s\n" "$(tail -n 20 "$tmp")")"
+            fi
+        fi
+    fi
+
+    # Frontend: eslint (mirrors frontend-us CI lane)
+    if [ "$combined_status" = "OK" ] && [ "$has_ts" = "1" ] && [ -f "frontend-us/package.json" ]; then
+        ( cd frontend-us && timeout 60 npm run --silent lint ) >"$tmp" 2>&1
+        rc=$?
+        if [ $rc -ne 0 ]; then
+            combined_status="FAILED"
+            FORMAT_TAIL="$(printf "eslint (frontend-us):\n%s\n" "$(tail -n 20 "$tmp")")"
+        fi
+    fi
+
+    rm -f "$tmp"
+
+    if [ "$combined_status" = "FAILED" ]; then
+        FORMAT_STATUS="FAILED"
+    elif [ "$has_py" = "1" ] || [ "$has_ts" = "1" ] || [ "$has_java" = "1" ]; then
+        FORMAT_STATUS="OK"
+    else
+        FORMAT_STATUS="UNSUPPORTED"
+    fi
+}
+
+# ---------------------------------------------------------------------------
 # BLAST-2: JaCoCo XML parsing. Cached once per invocation.
 # ---------------------------------------------------------------------------
 JACOCO_XML="${JACOCO_XML_OVERRIDE:-$PROJECT/app/build/reports/jacoco/test/jacocoTestReport.xml}"
@@ -442,6 +507,7 @@ count_callers() {
 # ---------------------------------------------------------------------------
 if should_run_compile; then
     run_compile
+    run_format_check
 fi
 
 # ---------------------------------------------------------------------------
@@ -468,6 +534,18 @@ REPORT="$(mktemp)"
             echo
             echo '```'
             echo "$COMPILE_TAIL"
+            echo '```'
+        fi
+        echo
+    fi
+    if [ "$FORMAT_STATUS" != "SKIPPED" ] && [ "$FORMAT_STATUS" != "UNSUPPORTED" ]; then
+        echo "## Format / lint check"
+        echo
+        echo "Status: **$FORMAT_STATUS**"
+        if [ "$FORMAT_STATUS" != "OK" ]; then
+            echo
+            echo '```'
+            echo "$FORMAT_TAIL"
             echo '```'
         fi
         echo
@@ -587,7 +665,7 @@ case "$MODE" in
         exit 0
         ;;
     stop)
-        echo "[blast-radius] session ${SESSION}: $TOTAL symbols touched, $UNCOVERED UNCOVERED, compile=$COMPILE_STATUS" >&2
+        echo "[blast-radius] session ${SESSION}: $TOTAL symbols touched, $UNCOVERED UNCOVERED, compile=$COMPILE_STATUS, format=$FORMAT_STATUS" >&2
 
         # BLAST-3: block if UNCOVERED rows exist unless [no-blast-check] was posted.
         if [ "$UNCOVERED" -gt 0 ]; then
@@ -606,6 +684,16 @@ case "$MODE" in
         # Compile failures also block on stop.
         if [ "$COMPILE_STATUS" = "FAILED" ]; then
             REASON="blast-radius compile check failed. See .claude/blast-radius-logs/${SESSION}.md for the last 20 lines of compiler output."
+            echo "[blast-radius] BLOCKING Stop: $REASON" >&2
+            jq -n --arg r "$REASON" '{decision:"block", reason:$r}' 2>/dev/null || true
+            rm -f "$REPORT"
+            exit 2
+        fi
+
+        # Format / lint failures also block on stop — same gate as CI so
+        # we catch ruff format / eslint drift before pushing.
+        if [ "$FORMAT_STATUS" = "FAILED" ]; then
+            REASON="blast-radius format/lint check failed. Run \`uv run ruff format src/ tests/\` (data-service) or \`npm run lint\` (frontend-us). See .claude/blast-radius-logs/${SESSION}.md for the failing tail."
             echo "[blast-radius] BLOCKING Stop: $REASON" >&2
             jq -n --arg r "$REASON" '{decision:"block", reason:$r}' 2>/dev/null || true
             rm -f "$REPORT"
