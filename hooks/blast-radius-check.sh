@@ -158,10 +158,6 @@ SRC="$(echo "$CHANGED" | grep -E '\.(java|kt|py|ts|tsx|js|jsx)$' \
     | grep -vE '(Test|Spec|IT)\.(java|kt)$' \
     || true)"
 
-if [ -z "$SRC" ]; then
-    exit 0
-fi
-
 LOG_DIR="$PROJECT/.claude/blast-radius-logs"
 mkdir -p "$LOG_DIR"
 LOG="$LOG_DIR/${SESSION}.md"
@@ -176,6 +172,40 @@ else
     mkdir -p "$PROJECT/.claude"
     printf "%s\nblast-radius-logs/\n" "$GITIGNORE_MARKER" \
         > "$PROJECT/.claude/.gitignore"
+fi
+
+# ---------------------------------------------------------------------------
+# Edit-marker scoping. The working tree is often dirty from prior sessions
+# or manual user edits, and we do not want to scold the agent for code it
+# never touched. In postedit mode, append the edited file to a per-project
+# marker and restrict SRC to that single file. In stop mode, restrict SRC
+# to the union of files edited since the last successful stop — if the
+# marker is empty, nothing was edited and there is nothing to check.
+# The marker is truncated on every passing stop (escape-hatch or clean).
+# ---------------------------------------------------------------------------
+EDIT_MARKER="$LOG_DIR/edits-pending.txt"
+
+if [ "$MODE" = "postedit" ] && [ -n "$PAYLOAD_JSON" ]; then
+    EDITED_FILE="$(jq -r '.tool_input.file_path // .tool_input.notebook_path // ""' <<< "$PAYLOAD_JSON" 2>/dev/null || echo "")"
+    if [ -n "$EDITED_FILE" ]; then
+        case "$EDITED_FILE" in
+            "$PROJECT"/*) EDITED_REL="${EDITED_FILE#$PROJECT/}" ;;
+            *)            EDITED_REL="$EDITED_FILE" ;;
+        esac
+        printf '%s\n' "$EDITED_REL" >> "$EDIT_MARKER"
+        SRC="$(printf '%s\n' "$SRC" | grep -Fx -- "$EDITED_REL" || true)"
+    fi
+fi
+
+if [ "$MODE" = "stop" ]; then
+    if [ ! -s "$EDIT_MARKER" ]; then
+        exit 0
+    fi
+    SRC="$(printf '%s\n' "$SRC" | grep -Fxf "$EDIT_MARKER" || true)"
+fi
+
+if [ -z "$SRC" ]; then
+    exit 0
 fi
 
 # ---------------------------------------------------------------------------
@@ -203,6 +233,7 @@ extract_symbols() {
                 | grep -E '^\+[^+]' \
                 | grep -oE '^(\+)(def|class|async def)[[:space:]]+[a-zA-Z_][a-zA-Z0-9_]*' \
                 | sed -E 's/^\+(def|class|async def)[[:space:]]+//' \
+                | grep -v '^_' \
                 | while read -r name; do
                     [ -n "$name" ] && echo "$file|$name|python-symbol"
                 done
@@ -671,6 +702,7 @@ case "$MODE" in
         if [ "$UNCOVERED" -gt 0 ]; then
             if has_escape_hatch; then
                 echo "[blast-radius] [no-blast-check] present, allowing Stop" >&2
+                : > "$EDIT_MARKER"
                 rm -f "$REPORT"
                 exit 0
             fi
@@ -700,6 +732,7 @@ case "$MODE" in
             exit 2
         fi
 
+        : > "$EDIT_MARKER"
         rm -f "$REPORT"
         exit 0
         ;;
