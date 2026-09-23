@@ -190,9 +190,43 @@ fi
 # marker and restrict SRC to that single file. In stop mode, restrict SRC
 # to the union of files edited since the last successful stop — if the
 # marker is empty, nothing was edited and there is nothing to check.
-# The marker is truncated on every passing stop (escape-hatch or clean).
+# The marker is cleared on every passing stop (escape-hatch or clean).
+#
+# ONE MARKER PER SESSION (2026-09-23). The marker used to be one file per
+# project. Several sessions often share a project, so session B's passing
+# stop truncated the file and erased session A's pending edits; A's stop
+# then found it empty and exited 0 without checking A's uncovered code.
+# The key is `session_id` from the hook's stdin JSON, which Claude Code sends
+# on both PostToolUse and Stop. $SESSION cannot be the key: CLAUDE_SESSION_ID
+# is not set in the hook environment, so $SESSION is a per-run timestamp.
+# A subagent's edits carry its parent's session_id, and a subagent finishing
+# fires SubagentStop, not Stop, so the parent's Stop answers for its agents'
+# edits. That is intended.
+# No session_id in the payload: fall back to the old shared file, so the
+# behaviour is never worse than before. A per-session file is deleted on a
+# passing stop; the shared file is truncated, as before.
 # ---------------------------------------------------------------------------
-EDIT_MARKER="$LOG_DIR/edits-pending.txt"
+PAYLOAD_SESSION_ID=""
+if [ -n "$PAYLOAD_JSON" ]; then
+    PAYLOAD_SESSION_ID="$(jq -r '.session_id // "" | strings' <<< "$PAYLOAD_JSON" 2>/dev/null || true)"
+fi
+PAYLOAD_SESSION_ID="${PAYLOAD_SESSION_ID//[^A-Za-z0-9_-]/_}"
+PAYLOAD_SESSION_ID="${PAYLOAD_SESSION_ID:0:128}"
+if [ -n "$PAYLOAD_SESSION_ID" ]; then
+    EDIT_MARKER="$LOG_DIR/edits-pending-${PAYLOAD_SESSION_ID}.txt"
+else
+    EDIT_MARKER="$LOG_DIR/edits-pending.txt"
+fi
+clear_edit_marker() {
+    if [ -n "$PAYLOAD_SESSION_ID" ]; then
+        rm -f "$EDIT_MARKER"
+    else
+        : > "$EDIT_MARKER"
+    fi
+}
+# A session that ends on a blocked stop and never stops again leaves its
+# file behind. Sweep per-session files untouched for 14 days.
+find "$LOG_DIR" -maxdepth 1 -type f -name 'edits-pending-*.txt' -mtime +14 -delete 2>/dev/null || true
 
 if [ "$MODE" = "postedit" ] && [ -n "$PAYLOAD_JSON" ]; then
     EDITED_FILE="$(jq -r '.tool_input.file_path // .tool_input.notebook_path // ""' <<< "$PAYLOAD_JSON" 2>/dev/null || echo "")"
@@ -211,6 +245,11 @@ if [ "$MODE" = "stop" ]; then
         exit 0
     fi
     SRC="$(printf '%s\n' "$SRC" | grep -Fxf "$EDIT_MARKER" || true)"
+    # Only non-source files were edited: nothing to check, the stop passes.
+    # Without this a per-session file listing only docs would never be removed.
+    if [ -z "$SRC" ] && [ -n "$PAYLOAD_SESSION_ID" ]; then
+        rm -f "$EDIT_MARKER"
+    fi
 fi
 
 if [ -z "$SRC" ]; then
@@ -1043,7 +1082,7 @@ case "$MODE" in
         if [ "$UNCOVERED" -gt 0 ]; then
             if has_escape_hatch; then
                 echo "[blast-radius] [no-blast-check] present, allowing Stop" >&2
-                : > "$EDIT_MARKER"
+                clear_edit_marker
                 rm -f "$REPORT"
                 exit 0
             fi
@@ -1073,7 +1112,7 @@ case "$MODE" in
             exit 2
         fi
 
-        : > "$EDIT_MARKER"
+        clear_edit_marker
         rm -f "$REPORT"
         exit 0
         ;;

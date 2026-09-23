@@ -15,7 +15,7 @@
 #
 # Usage: HOOK=<hook under test> OLD_HOOK=<pre-change hook> bash test_blast_radius.sh
 set -uo pipefail
-HOOK="${HOOK:-/home/edgardo/.claude/hooks/blast-radius-check.sh}"
+HOOK="${HOOK:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/blast-radius-check.sh}"
 OLD_HOOK="${OLD_HOOK:-/home/edgardo/.claude/hooks/blast-radius-check.sh.bak-2026-09-23-pycov}"
 SCRATCH_ROOT="${SCRATCH_ROOT:-/tmp/claude-1000/-mnt-bigdata-home-edgardo-projectsd-narrative-studio/7a4d0516-84f1-4bca-833e-755ce920eafa/scratchpad}"
 pass=0; fail=0
@@ -208,6 +208,74 @@ r="$(new_java_repo jnone)"; rm -f "$r/jacoco.xml"
 rc="$(run_stop "$r" j3)"; L="$(logof "$r" j3)"
 [ "$(col "$L" uncoveredM Source)" = "heuristic" ] && [ "$rc" = "0" ] \
   && ok "Java without a report: heuristic, exit 0" || no "java heuristic" "source '$(col "$L" uncoveredM Source)' exit $rc"
+
+echo "Edit marker: one per session"
+# post <repo> <log-name> <payload-session-id or ""> <file>  -- a postedit as Claude Code sends it
+post() {
+  local repo="$1" log="$2" sid="$3" f="$4" p
+  if [ -n "$sid" ]; then p="{\"session_id\":\"$sid\",\"tool_input\":{\"file_path\":\"$f\"}}"
+  else p="{\"tool_input\":{\"file_path\":\"$f\"}}"; fi
+  printf '%s' "$p" | CLAUDE_PROJECT_DIR="$repo" CLAUDE_SESSION_ID="$log" bash "$HOOK" postedit >/dev/null 2>&1
+}
+# stop <repo> <log-name> <payload-session-id or ""> -> exit code; stderr in $tmp/err.<log-name>
+stop() {
+  local repo="$1" log="$2" sid="$3" p
+  if [ -n "$sid" ]; then p="{\"session_id\":\"$sid\",\"stop_hook_active\":false}"
+  else p='{"stop_hook_active":false}'; fi
+  printf '%s' "$p" | CLAUDE_PROJECT_DIR="$repo" CLAUDE_SESSION_ID="$log" bash "$HOOK" stop \
+    2>"$tmp/err.$log" >/dev/null
+  echo $?
+}
+
+# No report: A's uncovered symbol is a heuristic warning, so B's stop passes
+# and clears whatever marker it reads.
+r="$(new_py_repo sess2)"; D="$r/.claude/blast-radius-logs"
+post "$r" mA1 "sess-A" "$r/pkg/mod.py"
+post "$r" mB1 "sess-B" "$r/README.md"
+rc="$(stop "$r" mB2 "sess-B")"
+[ "$rc" = "0" ] && ok "session B, which edited no source, stops with exit 0" || no "B clean stop" "exit $rc"
+rc="$(stop "$r" mA2 "sess-A")"
+[ "$(col "$(logof "$r" mA2)" helper Status)" = "UNCOVERED" ] \
+  && ok "session A's stop still reports A's symbol after B's clean stop" \
+  || no "A's pending edit survives B's stop" "A's stop exit $rc, row '$(col "$(logof "$r" mA2)" helper Status)'"
+grep -q 'WARNING (not blocking)' "$tmp/err.mA2" && ok "session A's stop prints A's warning" \
+                                             || no "A's warning" "stderr: $(cat "$tmp/err.mA2")"
+ls "$D"/edits-pending-*sess-A* >/dev/null 2>&1 \
+  && no "A's marker is removed on A's passing stop" "$(ls "$D")" \
+  || ok "A's marker is removed on A's passing stop"
+ls "$D"/edits-pending-*sess-B* >/dev/null 2>&1 \
+  && no "B's marker is removed on B's passing stop" "$(ls "$D")" \
+  || ok "B's marker is removed on B's passing stop"
+
+# With a fresh report A's symbol blocks; B, which touched none of it, must not be blocked by it.
+r="$(new_py_repo sess2cov)"
+touch -d '-60 seconds' "$r/pkg/mod.py"; write_cov_json "$r"
+post "$r" nA1 "sess-A" "$r/pkg/mod.py"
+rc="$(stop "$r" nB1 "sess-B")"
+[ "$rc" = "0" ] && ok "session B is not blocked by session A's uncovered edit" || no "B not blocked by A" "exit $rc"
+rc="$(stop "$r" nA2 "sess-A")"
+[ "$rc" = "2" ] && [ "$(col "$(logof "$r" nA2)" unused_fn Status)" = "UNCOVERED" ] \
+  && ok "session A's stop blocks on A's coverage.py UNCOVERED row" \
+  || no "A blocks" "exit $rc, row '$(col "$(logof "$r" nA2)" unused_fn Status)'"
+
+# A hostile session_id cannot name a file outside the log directory.
+r="$(new_py_repo sesspath)"
+post "$r" pA1 "../../../x/y" "$r/pkg/mod.py"
+[ ! -e "$r/x" ] && [ ! -e "$tmp/x" ] && ls "$r/.claude/blast-radius-logs"/edits-pending-* >/dev/null 2>&1 \
+  && ok "a session_id with path characters stays inside the log directory" \
+  || no "session_id sanitised" "$(ls -R "$r" | head -20)"
+
+# Fallback: no session_id in the payload uses the one shared file, as before.
+r="$(new_py_repo sessnone)"; D="$r/.claude/blast-radius-logs"
+post "$r" fA1 "" "$r/pkg/mod.py"
+grep -qx 'pkg/mod.py' "$D/edits-pending.txt" 2>/dev/null \
+  && ok "no session_id: postedit appends to the shared edits-pending.txt" \
+  || no "fallback postedit" "$(ls "$D")"
+rc="$(stop "$r" fA2 "")"
+[ "$(col "$(logof "$r" fA2)" helper Status)" = "UNCOVERED" ] && [ "$rc" = "0" ] \
+  && ok "no session_id: stop reads the shared file" || no "fallback stop" "exit $rc"
+[ -e "$D/edits-pending.txt" ] && [ ! -s "$D/edits-pending.txt" ] \
+  && ok "no session_id: a passing stop truncates the shared file" || no "fallback truncate" "$(ls -l "$D")"
 
 echo "Dedup wrapper"
 WRAPPER="${WRAPPER:-/home/edgardo/.claude/hooks/blast-radius-dedup.sh}"
