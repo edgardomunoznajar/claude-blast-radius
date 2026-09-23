@@ -11,13 +11,22 @@
 #      (Java public methods, Python top-level def/class, TS exports)
 #   4. greps the project for other callers of those symbols
 #   5. flags callers that have NO test references
-#   6. (BLAST-2) parses JaCoCo XML for real per-method coverage
+#   6. reads real coverage, chosen by the symbol's language:
+#        Java/Kotlin -> JaCoCo XML (BLAST-2; JACOCO_XML_OVERRIDE)
+#        Python      -> an existing coverage.py JSON or Cobertura XML report
+#                       (PY_COVERAGE_REPORT_OVERRIDE; never generated here)
+#        TS/JS       -> none; the grep heuristic only
+#      Each report row names its Source: jacoco, coverage.py, heuristic, stale.
 #   7. (BLAST-2) runs compile check in Stop mode OR on `[blast-compile]`
 #   8. appends a report to .claude/blast-radius-logs/<session>.md
 #   9. in `postedit` mode: prints the report as advisory context,
 #      exits 0 (never blocks)
-#  10. (BLAST-3) in `stop` mode: exits 2 if UNCOVERED callers exist
-#      AND the closing message lacks `[no-blast-check]`.
+#  10. (BLAST-3) in `stop` mode: exits 2 if UNCOVERED rows decided by
+#      jacoco or coverage.py exist AND the closing message lacks
+#      `[no-blast-check]`. UNCOVERED rows decided by the heuristic (no
+#      report, or a report older than the source) only WARN, unless
+#      BLAST_BLOCK_ON_HEURISTIC=1 (2026-09-23: the name grep cannot see a
+#      FastAPI handler tested through its URL, so it blocked forever).
 #      Honours `stop_hook_active` to prevent infinite loops.
 #
 # Motivator: the 2026-04-14 Sprint 12 findNearestByEmbeddingAndJurisdiction
@@ -520,6 +529,269 @@ jacoco_lookup() {
 }
 
 # ---------------------------------------------------------------------------
+# Python coverage: read an EXISTING coverage.py report. Never generate one --
+# running a suite at Stop would cost minutes per session.
+#
+# Format: coverage.py JSON (`coverage json`, `pytest --cov-report=json`) is
+# preferred; Cobertura XML (`coverage xml`, `--cov-report=xml`) is also read.
+# Both reduce to per-file sets of executed and missing line numbers.
+#
+# Report lookup, per touched Python file: $PY_COVERAGE_REPORT_OVERRIDE if set;
+# otherwise the nearest coverage.json, then coverage.xml, walking up from the
+# file's directory to the project root (so a monorepo's data-service/coverage.xml
+# is found for data-service files).
+#
+# A symbol is executed when any line of its BODY ran. The `def`/`class` line and
+# its decorators run at import, so they are not counted. For a class, the
+# bodies of its methods are counted (the whole class if it has none).
+#
+# A report older than the symbol's file is `stale` and never counts as
+# coverage; the row falls back to the heuristic.
+#
+# Route handlers: a function decorated @x.get("/p") / .post / .route / ... is
+# called by the framework, not by name. Its path is returned so the heuristic
+# can count test references to the URL, and the route counts as a caller.
+#
+# Output, one line per symbol:
+#   S|file|name|source|executed(1/0/-)|cell|route paths|route test refs
+# and one line per report consulted:
+#   R|path|state
+# ---------------------------------------------------------------------------
+PY_COVERAGE_OVERRIDE="${PY_COVERAGE_REPORT_OVERRIDE:-}"
+PYCOV_CACHE=""
+
+# Heuristic rows (no report, or a stale one) warn by default. This opt-in makes
+# them block Stop the way they did before 2026-09-23.
+case "${BLAST_BLOCK_ON_HEURISTIC:-}" in
+    1|true|yes|on) BLOCK_ON_HEURISTIC=1 ;;
+    *)             BLOCK_ON_HEURISTIC=0 ;;
+esac
+
+init_pycov() {
+    local py_syms
+    py_syms="$(printf '%s\n' "$SYMBOLS" | awk -F'|' '$3 == "python-symbol" { print $1 "|" $2 }')"
+    [ -n "$py_syms" ] || return 0
+    # The symbol list goes in argv: the heredoc below occupies stdin.
+    PYCOV_CACHE="$(timeout 30 python3 - "$PROJECT" "$PY_COVERAGE_OVERRIDE" "$py_syms" 2>/dev/null <<'PY' || true
+import ast, json, os, re, sys
+import xml.etree.ElementTree as ET
+
+project = os.path.realpath(sys.argv[1])
+override = sys.argv[2]
+ROUTE_ATTRS = {"get", "post", "put", "delete", "patch", "head", "options",
+               "trace", "api_route", "route", "websocket"}
+PRUNE = {"node_modules", ".git", "build", "target", ".venv", "dist", "__pycache__"}
+TEST_DIRS = {"test", "tests", "spec", "specs", "__tests__"}
+EXTS = (".java", ".kt", ".py", ".ts", ".tsx", ".js", ".jsx")
+
+
+def clean(s):
+    return str(s).replace("|", "/").replace("\n", " ")
+
+
+def body_lines(fn):
+    body = fn.body
+    if (len(body) > 1 and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)):
+        body = body[1:]
+    return set(range(body[0].lineno, fn.end_lineno + 1))
+
+
+def symbol_info(path, name):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            tree = ast.parse(fh.read())
+    except Exception:
+        return None, []
+    node = None
+    for n in tree.body:
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name == name:
+            node = n
+    if node is None:
+        return None, []
+    if isinstance(node, ast.ClassDef):
+        lines = set()
+        for n in ast.walk(node):
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                lines |= body_lines(n)
+        if not lines:
+            lines = set(range(node.lineno, node.end_lineno + 1))
+    else:
+        lines = body_lines(node)
+    routes = []
+    for d in node.decorator_list:
+        if isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute) and d.func.attr in ROUTE_ATTRS:
+            p = None
+            if d.args and isinstance(d.args[0], ast.Constant) and isinstance(d.args[0].value, str):
+                p = d.args[0].value
+            for k in d.keywords:
+                if k.arg == "path" and isinstance(k.value, ast.Constant) and isinstance(k.value.value, str):
+                    p = k.value.value
+            if p and p.strip("/"):
+                routes.append(p)
+    return lines, routes
+
+
+def find_report(path):
+    if override:
+        return override
+    d = os.path.dirname(path)
+    while True:
+        for n in ("coverage.json", "coverage.xml"):
+            c = os.path.join(d, n)
+            if os.path.isfile(c):
+                return c
+        if d == project or not d.startswith(project) or d == os.path.dirname(d):
+            return None
+        d = os.path.dirname(d)
+
+
+_reports = {}
+
+
+def load(rp):
+    """-> (files {key: (executed set, missing set)}, extra base dirs) or None."""
+    if rp in _reports:
+        return _reports[rp]
+    out = None
+    try:
+        files, bases = {}, []
+        if rp.endswith(".json"):
+            with open(rp, encoding="utf-8") as fh:
+                j = json.load(fh)
+            for k, v in (j.get("files") or {}).items():
+                files[k] = (set(v.get("executed_lines") or []), set(v.get("missing_lines") or []))
+        else:
+            root = ET.parse(rp).getroot()
+            bases = [s.text.strip() for s in root.iter("source") if s.text and s.text.strip()]
+            for c in root.iter("class"):
+                fn = c.get("filename", "")
+                ex, mi = files.setdefault(fn, (set(), set()))
+                for ln in c.iter("line"):
+                    (ex if int(ln.get("hits", "0")) > 0 else mi).add(int(ln.get("number", "0")))
+        out = (files, bases)
+    except Exception:
+        out = None
+    _reports[rp] = out
+    return out
+
+
+def match(files, bases, rp, abs_def, rel_def):
+    base = os.path.dirname(os.path.abspath(rp))
+    best, best_len = None, -1
+    for k in files:
+        kp = k.replace("\\", "/")
+        roots = [""] if os.path.isabs(kp) else [base] + bases
+        for r in roots:
+            if os.path.realpath(os.path.join(r, kp)) == abs_def:
+                return k
+        kn = os.path.normpath(kp)
+        if kn == rel_def or kn.endswith("/" + rel_def) or abs_def.endswith("/" + kn):
+            if len(kn) > best_len:
+                best, best_len = k, len(kn)
+    return best
+
+
+def route_regex(p):
+    parts = re.split(r"(\{[^}]*\})", p.rstrip("/"))
+    rx = "".join(r"[^/\"'?#\s]+" if (x.startswith("{") and x.endswith("}")) else re.escape(x)
+                 for x in parts)
+    return rx + r"/?(?=[\"'?#`]|\s|$)"
+
+
+def is_test_file(rel):
+    parts = rel.split("/")
+    base = parts[-1]
+    return (any(p in TEST_DIRS for p in parts[:-1]) or base.startswith("test_")
+            or base.endswith("_test.py") or base == "conftest.py")
+
+
+_test_texts = None
+
+
+def test_texts():
+    global _test_texts
+    if _test_texts is None:
+        _test_texts = []
+        for dp, dns, fns in os.walk(project):
+            dns[:] = [d for d in dns if d not in PRUNE]
+            for f in fns:
+                if not f.endswith(EXTS):
+                    continue
+                full = os.path.join(dp, f)
+                if not is_test_file(os.path.relpath(full, project)):
+                    continue
+                try:
+                    if os.path.getsize(full) > 2_000_000:
+                        continue
+                    with open(full, encoding="utf-8", errors="replace") as fh:
+                        _test_texts.append(fh.read())
+                except Exception:
+                    pass
+    return _test_texts
+
+
+def route_refs(routes):
+    rxs = [re.compile(route_regex(p)) for p in routes]
+    n = 0
+    for text in test_texts():
+        for line in text.splitlines():
+            if any(r.search(line) for r in rxs):
+                n += 1
+    return n
+
+
+seen_reports = {}
+for raw in sys.argv[3].split("\n"):
+    if "|" not in raw:
+        continue
+    rel_def, name = raw.split("|", 1)
+    abs_def = os.path.realpath(os.path.join(project, rel_def))
+    lines, routes = symbol_info(abs_def, name)
+    rrefs = route_refs(routes) if routes else 0
+    source, executed, cell = "heuristic", "-", "no coverage.py report"
+    rp = find_report(abs_def)
+    if rp and not os.path.isfile(rp):
+        seen_reports[rp] = "override set but file missing"
+        cell = "override report missing"
+        rp = None
+    if rp:
+        rep = load(rp)
+        if rep is None:
+            seen_reports.setdefault(rp, "unreadable")
+            cell = "coverage.py report unreadable"
+        elif os.path.getmtime(rp) < os.path.getmtime(abs_def):
+            seen_reports[rp] = "stale for at least one touched file"
+            source, cell = "stale", "report older than source"
+        else:
+            seen_reports.setdefault(rp, "fresh")
+            files, bases = rep
+            key = match(files, bases, rp, abs_def, rel_def)
+            if key is None:
+                cell = "file not in coverage.py report"
+            elif lines is None:
+                cell = "symbol not found by ast"
+            else:
+                ex, mi = files[key]
+                run = len(lines & ex)
+                total = len(lines & (ex | mi))
+                if total == 0:
+                    cell = "no executable body lines in report"
+                else:
+                    source = "coverage.py"
+                    executed = "1" if run > 0 else "0"
+                    cell = f"executed {run}/{total} body lines"
+    print("|".join(["S", clean(rel_def), clean(name), source, executed, clean(cell),
+                    clean(",".join(routes)), str(rrefs)]))
+for rp, state in seen_reports.items():
+    print("|".join(["R", clean(rp), clean(state)]))
+PY
+)"
+}
+init_pycov
+
+# ---------------------------------------------------------------------------
 # Caller discovery.
 # ---------------------------------------------------------------------------
 count_callers() {
@@ -581,20 +853,40 @@ REPORT="$(mktemp)"
         fi
         echo
     fi
+    echo "## Coverage sources"
+    echo
+    echo "The reader is chosen by each symbol's language. The Source column names what decided each row."
+    echo
     if [ "$JACOCO_AVAILABLE" = "1" ] && [ "$JACOCO_STALE" = "1" ]; then
-        echo "> jacoco report older than 1h — coverage values may be stale"
-        echo
-    elif [ "$JACOCO_AVAILABLE" = "0" ]; then
-        echo "> jacoco report missing or stale — coverage inferred from test path grep"
-        echo
+        echo "- Java/Kotlin: jacoco \`$JACOCO_XML\`, loaded, older than 1h — coverage values may be stale"
+    elif [ "$JACOCO_AVAILABLE" = "1" ]; then
+        echo "- Java/Kotlin: jacoco \`$JACOCO_XML\`, loaded (fresh)"
+    else
+        echo "- Java/Kotlin: jacoco report missing — rows use the heuristic (set JACOCO_XML_OVERRIDE to point at one)"
     fi
+    PY_REPORT_LINES="$(printf '%s\n' "$PYCOV_CACHE" | awk -F'|' '$1 == "R" { printf "- Python: coverage.py `%s`, %s\n", $2, $3 }')"
+    if [ -n "$PY_REPORT_LINES" ]; then
+        printf '%s\n' "$PY_REPORT_LINES"
+    else
+        echo "- Python: no coverage.py report found (looked for coverage.json, coverage.xml from each file's directory up to the project root; set PY_COVERAGE_REPORT_OVERRIDE to point at one). The hook never generates one."
+    fi
+    echo "- TypeScript/JavaScript: heuristic only"
+    echo "- heuristic = grep for the symbol's name in test paths (plus, for a Python route handler, its URL path)."
+    echo
+    if [ "$BLOCK_ON_HEURISTIC" = "1" ]; then
+        echo "> Blocking: rows decided by jacoco or coverage.py block Stop. BLAST_BLOCK_ON_HEURISTIC=1 is set, so heuristic and stale rows block too."
+    else
+        echo "> Blocking: rows decided by jacoco or coverage.py block Stop. Heuristic and stale rows warn only. Set BLAST_BLOCK_ON_HEURISTIC=1 to make them block."
+    fi
+    echo
     echo "## Public symbols touched"
     echo
-    echo "| Symbol | Kind | Defined in | Callers (non-test) | Test refs | Coverage | Status |"
-    echo "|---|---|---|---:|---:|---|---|"
+    echo "| Symbol | Kind | Defined in | Callers (non-test) | Test refs | Coverage | Source | Status | Blocks |"
+    echo "|---|---|---|---:|---:|---|---|---|---|"
 } > "$REPORT"
 
-UNCOVERED=0
+UNCOVERED=0        # UNCOVERED rows that block Stop
+WARN_UNCOVERED=0   # UNCOVERED rows that only warn (heuristic or stale, opt-in unset)
 while IFS='|' read -r def_file symbol kind; do
     [ -z "${symbol:-}" ] && continue
     HITS="$(count_callers "$symbol" "$def_file")"
@@ -602,10 +894,32 @@ while IFS='|' read -r def_file symbol kind; do
     TEST_REFS="$(echo "$HITS" | grep -Ec '/(test|tests|spec|specs|__tests__)/' || true)"
     NON_TEST="${NON_TEST:-0}"; TEST_REFS="${TEST_REFS:-0}"
 
-    # Coverage bucket. Jacoco takes precedence when available.
+    # Coverage bucket. The reader is chosen by the symbol's language:
+    # java-method -> jacoco, python-symbol -> coverage.py, else heuristic.
     COV_CELL="-"
+    SOURCE="heuristic"
     JACO_UNCOVERED=0
-    if [ "$JACOCO_AVAILABLE" = "1" ]; then
+    PY_EXECUTED="-"
+    CALLERS_EFF="$NON_TEST"
+    TEST_REFS_EFF="$TEST_REFS"
+    if [ "$kind" = "python-symbol" ]; then
+        PLINE="$(awk -F'|' -v f="$def_file" -v s="$symbol" \
+            '$1 == "S" && $2 == f && $3 == s { print; exit }' <<< "$PYCOV_CACHE")"
+        if [ -n "$PLINE" ]; then
+            IFS='|' read -r _ _ _ P_SRC P_EXEC P_CELL P_ROUTES P_RREFS <<< "$PLINE"
+            SOURCE="$P_SRC"
+            PY_EXECUTED="$P_EXEC"
+            COV_CELL="$P_CELL"
+            if [ -n "$P_ROUTES" ]; then
+                # The framework calls a route handler: the route is a caller,
+                # and a test that requests its URL is a test reference.
+                CALLERS_EFF=$((NON_TEST + 1))
+                TEST_REFS_EFF=$((TEST_REFS + ${P_RREFS:-0}))
+                COV_CELL="$COV_CELL; route ${P_ROUTES}: ${P_RREFS:-0} test refs"
+            fi
+        fi
+    elif [ "$kind" = "java-method" ] && [ "$JACOCO_AVAILABLE" = "1" ]; then
+        SOURCE="jacoco"
         JLINE="$(jacoco_lookup "$symbol")"
         if [ -n "$JLINE" ]; then
             J_MISSED="$(echo "$JLINE" | awk '{print $1}')"
@@ -624,30 +938,46 @@ while IFS='|' read -r def_file symbol kind; do
         fi
     fi
 
-    # Status: jacoco authoritative when present, grep heuristic otherwise.
-    if [ "$JACOCO_AVAILABLE" = "1" ]; then
+    # Status. jacoco and coverage.py are authoritative for their languages;
+    # everything else (and a stale coverage.py report) uses the grep heuristic.
+    if [ "$SOURCE" = "jacoco" ]; then
         if [ "$JACO_UNCOVERED" = "1" ] && [ "$NON_TEST" -gt 0 ]; then
             STATUS="UNCOVERED"
-            UNCOVERED=$((UNCOVERED + 1))
         elif [ "$NON_TEST" -gt 0 ]; then
             STATUS="covered"
         else
             STATUS="isolated"
         fi
-    else
-        if [ "$NON_TEST" -gt 0 ] && [ "$TEST_REFS" -eq 0 ]; then
+    elif [ "$SOURCE" = "coverage.py" ]; then
+        if [ "$PY_EXECUTED" = "0" ] && [ "$CALLERS_EFF" -gt 0 ]; then
             STATUS="UNCOVERED"
-            UNCOVERED=$((UNCOVERED + 1))
-        elif [ "$NON_TEST" -gt 0 ] && [ "$TEST_REFS" -gt 0 ]; then
+        elif [ "$CALLERS_EFF" -gt 0 ]; then
             STATUS="covered"
-        elif [ "$NON_TEST" -eq 0 ] && [ "$TEST_REFS" -eq 0 ]; then
+        else
+            STATUS="isolated"
+        fi
+    else
+        if [ "$CALLERS_EFF" -gt 0 ] && [ "$TEST_REFS_EFF" -eq 0 ]; then
+            STATUS="UNCOVERED"
+        elif [ "$CALLERS_EFF" -gt 0 ] && [ "$TEST_REFS_EFF" -gt 0 ]; then
+            STATUS="covered"
+        elif [ "$CALLERS_EFF" -eq 0 ] && [ "$TEST_REFS_EFF" -eq 0 ]; then
             STATUS="isolated"
         else
             STATUS="test-only"
         fi
     fi
-    printf "| \`%s\` | %s | %s | %s | %s | %s | %s |\n" \
-        "$symbol" "$kind" "$def_file" "$NON_TEST" "$TEST_REFS" "$COV_CELL" "$STATUS" \
+    BLOCKS="no"
+    if [ "$STATUS" = "UNCOVERED" ]; then
+        if [ "$SOURCE" = "jacoco" ] || [ "$SOURCE" = "coverage.py" ] || [ "$BLOCK_ON_HEURISTIC" = "1" ]; then
+            BLOCKS="yes"
+            UNCOVERED=$((UNCOVERED + 1))
+        else
+            WARN_UNCOVERED=$((WARN_UNCOVERED + 1))
+        fi
+    fi
+    printf "| \`%s\` | %s | %s | %s | %s | %s | %s | %s | %s |\n" \
+        "$symbol" "$kind" "$def_file" "$NON_TEST" "$TEST_REFS" "$COV_CELL" "$SOURCE" "$STATUS" "$BLOCKS" \
         >> "$REPORT"
 done <<< "$SYMBOLS"
 
@@ -659,6 +989,7 @@ TOTAL="$(echo "$SYMBOLS" | wc -l | tr -d ' ')"
     echo
     echo "- Symbols inspected: $TOTAL"
     echo "- UNCOVERED callers: $UNCOVERED"
+    echo "- UNCOVERED, heuristic only (warning, not blocking): $WARN_UNCOVERED"
     echo "- Compile: $COMPILE_STATUS"
     if [ "$JACOCO_AVAILABLE" = "1" ]; then
         if [ "$JACOCO_STALE" = "1" ]; then
@@ -674,6 +1005,13 @@ TOTAL="$(echo "$SYMBOLS" | wc -l | tr -d ' ')"
         echo "**Action**: walk each UNCOVERED row. Either add a test,"
         echo "convert the caller, or close the turn with \`[no-blast-check]\`."
     fi
+    if [ "$WARN_UNCOVERED" -gt 0 ]; then
+        echo
+        echo "**Warning**: $WARN_UNCOVERED UNCOVERED row(s) rest on the name-grep heuristic,"
+        echo "not on a fresh coverage report. They do not block. To make them block, set"
+        echo "BLAST_BLOCK_ON_HEURISTIC=1. To replace the guess, generate coverage.json"
+        echo "(\`pytest --cov=<pkg> --cov-report=json\`) before stopping."
+    fi
     echo
     echo "---"
     echo
@@ -686,8 +1024,8 @@ cat "$REPORT" >> "$LOG"
 # ---------------------------------------------------------------------------
 case "$MODE" in
     postedit)
-        echo "[blast-radius] $TOTAL symbol(s) touched, $UNCOVERED UNCOVERED — full report at .claude/blast-radius-logs/${SESSION}.md" >&2
-        if [ "$UNCOVERED" -gt 0 ]; then
+        echo "[blast-radius] $TOTAL symbol(s) touched, $UNCOVERED UNCOVERED, $WARN_UNCOVERED heuristic-only warning(s) — full report at .claude/blast-radius-logs/${SESSION}.md" >&2
+        if [ "$UNCOVERED" -gt 0 ] || [ "$WARN_UNCOVERED" -gt 0 ]; then
             TABLE="$(sed -n '/^## Public symbols touched/,$p' "$REPORT")"
             jq -Rs '{hookSpecificOutput:{hookEventName:"PostToolUse",additionalContext:.}}' \
                 <<< "$TABLE" 2>/dev/null || true
@@ -696,7 +1034,10 @@ case "$MODE" in
         exit 0
         ;;
     stop)
-        echo "[blast-radius] session ${SESSION}: $TOTAL symbols touched, $UNCOVERED UNCOVERED, compile=$COMPILE_STATUS, format=$FORMAT_STATUS" >&2
+        echo "[blast-radius] session ${SESSION}: $TOTAL symbols touched, $UNCOVERED UNCOVERED, $WARN_UNCOVERED heuristic-only, compile=$COMPILE_STATUS, format=$FORMAT_STATUS" >&2
+        if [ "$WARN_UNCOVERED" -gt 0 ]; then
+            echo "[blast-radius] WARNING (not blocking): $WARN_UNCOVERED UNCOVERED row(s) rest on the name-grep heuristic, not a coverage report. Set BLAST_BLOCK_ON_HEURISTIC=1 to block on them. See .claude/blast-radius-logs/${SESSION}.md" >&2
+        fi
 
         # BLAST-3: block if UNCOVERED rows exist unless [no-blast-check] was posted.
         if [ "$UNCOVERED" -gt 0 ]; then
